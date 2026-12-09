@@ -4,7 +4,7 @@ extends Node2D
 
 const LEVEL_W := 6200.0
 const GROUND_Y := 620.0
-const VIEW := Vector2(1280, 720)
+var VIEW := Vector2(1280, 720)      # visible screen: wider than 1280 on 20:9 / 21:9 phones (set in _ready)
 const BOSS_TRIGGER_X := 5250.0
 const HORIZON := 640   # y where the far background layers meet the ground
 const SOLDIER := Enemy.Type.SOLDIER
@@ -90,6 +90,8 @@ func _ready() -> void:
 	# The level node keeps running while paused (so the pause menu works);
 	# only the world and the touch controls actually freeze.
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	VIEW = Global.get_view_size()
+	cam_max_x = LEVEL_W - VIEW.x * 0.5
 	run_best = Global.personal_best(Global.player_name)
 	world = Node2D.new()
 	world.name = "World"
@@ -727,7 +729,7 @@ func _place_crates() -> void:
 
 func _build_camera() -> void:
 	camera = Camera2D.new()
-	camera.position = VIEW * 0.5
+	camera.position = Vector2(VIEW.x * 0.5, 720.0 - VIEW.y * 0.5)    # the ground stays at the bottom, extra height shows more sky
 	add_child(camera)
 	camera.make_current()
 
@@ -1206,7 +1208,7 @@ func _reset_for_stage() -> void:
 	boss_down = false
 	wave_idx = 0
 	cam_min_x = 0.0
-	cam_max_x = LEVEL_W - 640.0
+	cam_max_x = LEVEL_W - VIEW.x * 0.5
 	camera.position.x = VIEW.x * 0.5
 	player.global_position = Vector2(150.0, GROUND_Y - 4.0)
 	player.velocity = Vector2.ZERO
@@ -1330,6 +1332,7 @@ func _build_hud() -> void:
 	boss_box = Control.new()
 	boss_box.visible = false
 	boss_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	boss_box.position.x = (VIEW.x - 1280.0) * 0.5     # the bar below is laid out for 1280 wide
 	hud.add_child(boss_box)
 	var bb_bg := ColorRect.new()
 	bb_bg.color = Color(0, 0, 0, 0.75)
@@ -1347,11 +1350,12 @@ func _build_hud() -> void:
 
 	# top-right: sound + pause (large touch targets)
 	var pause_btn := Global.make_button("PAUSE", Color(0.25, 0.35, 0.6), Vector2(110, 58), 22)
-	pause_btn.position = Vector2(VIEW.x - 24.0 - 110.0, 14)
+	var ins := Global.safe_insets()
+	pause_btn.position = Vector2(VIEW.x - ins.y - 24.0 - 110.0, 14)
 	pause_btn.pressed.connect(_toggle_pause)
 	hud.add_child(pause_btn)
 	hud_mute_btn = Global.make_button("", Color(0.32, 0.32, 0.38), Vector2(130, 58), 20)
-	hud_mute_btn.position = Vector2(VIEW.x - 24.0 - 110.0 - 12.0 - 130.0, 14)
+	hud_mute_btn.position = Vector2(VIEW.x - ins.y - 24.0 - 110.0 - 12.0 - 130.0, 14)
 	hud_mute_btn.pressed.connect(_toggle_mute)
 	hud.add_child(hud_mute_btn)
 	pause_btn.focus_mode = Control.FOCUS_NONE   # Tab is the weapon switch key
@@ -1362,6 +1366,10 @@ func _build_hud() -> void:
 	_fade.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hud.add_child(_fade)
 	_refresh_mute_buttons()
+	if ins.x > 0.0:      # keep the left-hand HUD out of a camera notch / rounded corner
+		for c in hud.get_children():
+			if c is Control and c != _fade and (c as Control).position.x < 400.0 and (c as Control).size.x < VIEW.x * 0.8 and c != boss_box:
+				(c as Control).position.x += ins.x
 
 
 func _process(_delta: float) -> void:
@@ -1595,38 +1603,46 @@ func _build_touch_controls() -> void:
 
 func _touch_button(id: String) -> void:
 	var spec: Dictionary = Global.TOUCH_BUTTONS[id]
-	var radius := int(spec["radius"])
+	var tex_radius := roundi(float(spec["radius"]) * Global.TOUCH_TEX_OVERSAMPLE)   # drawn big, only ever scaled down
 	var glyph := str(spec["glyph"])
 	var text := str(spec["text"])
 	var color: Color = spec["color"]
 	var b := TouchScreenButton.new()
-	b.texture_normal = _btn_tex(radius, color, false, glyph)
-	b.texture_pressed = _btn_tex(radius, color, true, glyph)
+	b.texture_normal = _btn_tex(tex_radius, color, false, glyph)
+	b.texture_pressed = _btn_tex(tex_radius, color, true, glyph)
 	var shape := CircleShape2D.new()
-	shape.radius = float(radius) * 1.05
+	shape.radius = float(tex_radius) * 1.05          # the node scale shrinks / grows the hit area with the picture
 	b.shape = shape
 	b.shape_visible = false
 	b.action = str(spec["action"])
 	b.passby_press = glyph != ""
-	b.position = Global.get_touch_pos(id) - Vector2(radius, radius)
 	if text != "":
-		var l := Global.make_label(text, 18 if radius < 50 else 21, Color.WHITE, 5)
-		l.size = Vector2(radius * 2, radius * 2)
+		var base_font := 18 if float(spec["radius"]) < 50.0 else 21
+		var l := Global.make_label(text, roundi(base_font * Global.TOUCH_TEX_OVERSAMPLE), Color.WHITE, 8)
+		l.size = Vector2(tex_radius * 2, tex_radius * 2)
 		l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		b.add_child(l)
 	touch.add_child(b)
 	_touch_nodes[id] = b
+	_place_touch_button(id)
 
 
-## Moves the existing touch buttons to the saved layout (called after the layout editor closes).
+## Position + size of one touch button from the saved layout (centre, size multiplier, wide-screen anchoring).
+func _place_touch_button(id: String) -> void:
+	var b: TouchScreenButton = _touch_nodes.get(id)
+	if not is_instance_valid(b):
+		return
+	var tex_radius := roundi(float(Global.TOUCH_BUTTONS[id]["radius"]) * Global.TOUCH_TEX_OVERSAMPLE)
+	var node_scale := Global.get_touch_scale(id) / Global.TOUCH_TEX_OVERSAMPLE
+	b.scale = Vector2.ONE * node_scale
+	b.position = Global.get_touch_pos(id) - Vector2(tex_radius, tex_radius) * node_scale
+
+
+## Moves / resizes the existing touch buttons to the saved layout (called after the layout editor closes).
 func _apply_touch_layout() -> void:
 	for id in _touch_nodes:
-		var b: TouchScreenButton = _touch_nodes[id]
-		if not is_instance_valid(b):
-			continue
-		var radius := float(Global.TOUCH_BUTTONS[id]["radius"])
-		b.position = Global.get_touch_pos(id) - Vector2(radius, radius)
+		_place_touch_button(id)
 
 
 ## Opens the Controls Layout editor from the pause menu.
@@ -1677,6 +1693,9 @@ func _add_parallax(pb: ParallaxBackground, tex: Texture2D, scale_x: float) -> vo
 	spr.texture = tex
 	spr.centered = false
 	spr.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	if scale_x <= 0.0:      # the sky does not scroll: stretch it over the whole visible screen
+		spr.scale = Vector2(VIEW.x / float(tex.get_width()), VIEW.y / float(tex.get_height()))
+		spr.position = Vector2(0.0, 720.0 - VIEW.y)
 	layer.add_child(spr)
 	pb.add_child(layer)
 
@@ -1693,7 +1712,7 @@ func _build_atmosphere() -> void:
 	dust.lifetime = 9.0
 	dust.preprocess = 9.0
 	dust.emission_shape = CPUParticles2D.EMISSION_SHAPE_RECTANGLE
-	dust.emission_rect_extents = Vector2(700, 380)
+	dust.emission_rect_extents = Vector2(VIEW.x * 0.5 + 60.0, VIEW.y * 0.5 + 20.0)
 	dust.direction = Vector2(-1.0, 0.15)
 	dust.spread = 15.0
 	dust.gravity = Vector2.ZERO

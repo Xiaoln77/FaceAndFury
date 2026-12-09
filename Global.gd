@@ -26,6 +26,9 @@ const MIX_RATE := 22050
 ## (Controls Layout editor) and the custom positions are stored in the ConfigFile.
 const VIEW_SIZE := Vector2(1280, 720)
 const TOUCH_EDGE_MARGIN := 6.0
+const TOUCH_SCALE_MIN := 0.7
+const TOUCH_SCALE_MAX := 1.5
+const TOUCH_TEX_OVERSAMPLE := 1.5     # button textures are drawn at the biggest size and only ever scaled down (always crisp)
 const TOUCH_ORDER := ["left", "right", "up", "down", "shoot", "jump", "grenade", "swap"]
 const TOUCH_BUTTONS := {
 	"left": {"label": "LEFT", "action": "ui_left", "glyph": "left", "text": "", "radius": 45, "color": Color(0.7, 0.8, 1.0), "pos": Vector2(90, 550)},
@@ -47,6 +50,7 @@ const DEFAULT_SKIN := Color(0.96, 0.78, 0.62)
 const GAME_SCRIPT := "res://GameLevel.gd"
 const LOAD_MIN_GAME := 2.2            # seconds the screen stays up when deploying, so tips can be read
 const LOAD_MIN_MENU := 1.2
+const LOAD_MIN_BOOT := 2.8            # app-start boot screen
 const LOAD_BUILD_START := 0.24        # progress after the resource phase; the level build fills the rest
 const LOAD_TIMEOUT_MS := 15000        # fail-safe: never leave the player stuck on the loading screen
 const LOADING_TIPS: Array[String] = [
@@ -152,7 +156,9 @@ var default_faces := {}    # slot -> ImageTexture (procedural cartoon)
 var custom_flags := {}     # slot -> bool
 var face_modes := {}       # slot -> FACE_MODE_PHOTO / FACE_MODE_MODULAR (missing = photo / default face)
 var modular_faces := {}    # slot -> modular face config (see FaceBuilder.KEYS)
-var touch_layout := {}     # touch button id -> custom centre position (missing = default)
+var touch_layout := {}     # touch button id -> anchored offset (see _view_to_anchored); missing = default spot
+var touch_scales := {}     # touch button id -> size multiplier (missing = 1.0)
+var boot_done := false     # the app-start boot screen has been shown this session
 
 var level: Node = null     # set by GameLevel while a mission is running
 var boss_seed := 0         # picked every run: decides which boss variant comes first
@@ -185,7 +191,7 @@ func _setup_window() -> void:
 	var win := get_window()
 	win.content_scale_size = Vector2i(1280, 720)
 	win.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
-	win.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
+	win.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND      # wide phones show more of the level instead of black bars
 	if OS.has_feature("mobile"):
 		DisplayServer.screen_set_orientation(DisplayServer.SCREEN_LANDSCAPE)
 	Input.set_use_accumulated_input(false)
@@ -432,6 +438,31 @@ func _run_transition(to_game: bool, from: Node) -> void:
 	_end_transition()
 
 
+## App-start boot screen (shown once per launch, over the Main Menu). Real progress: the game script is
+## loaded in the background while the gauge runs, so the first mission starts faster too.
+func run_boot_screen() -> void:
+	if boot_done or _transitioning:
+		return
+	boot_done = true
+	_transitioning = true
+	if not is_instance_valid(_loading):
+		_loading = LoadingScreen.new()
+		add_child(_loading)
+	_loading.begin_boot(LOAD_MIN_BOOT, ui_title_font)
+	_loading.show_now()                   # covers the menu before its first frame
+	_loading.set_target(0.05)
+	await get_tree().process_frame
+	await _load_resource(GAME_SCRIPT, 0.05, 0.75, "")
+	for id in TOUCH_ORDER:                # validate the saved control layout against this screen
+		get_touch_pos(id)
+	_loading.set_target(1.0)
+	var started := Time.get_ticks_msec()
+	while not _loading.is_complete() and Time.get_ticks_msec() - started < LOAD_TIMEOUT_MS:
+		await get_tree().process_frame
+	await _loading.reveal(0.5)
+	_end_transition()
+
+
 func _end_transition() -> void:
 	if is_instance_valid(_loading):
 		_loading.hide_now()
@@ -442,7 +473,7 @@ func _end_transition() -> void:
 
 
 ## Threaded load with progress. Falls back to a normal load if the threaded request fails.
-func _load_resource(path: String, from_f: float, span: float) -> Resource:
+func _load_resource(path: String, from_f: float, span: float, label: String = "LOADING RESOURCES") -> Resource:
 	if not ResourceLoader.exists(path):
 		return null
 	var started := Time.get_ticks_msec()
@@ -451,13 +482,13 @@ func _load_resource(path: String, from_f: float, span: float) -> Resource:
 		while Time.get_ticks_msec() - started < LOAD_TIMEOUT_MS:
 			var status := ResourceLoader.load_threaded_get_status(path, progress)
 			if progress.size() > 0:
-				loading_report(from_f + span * float(progress[0]), "LOADING RESOURCES")
+				loading_report(from_f + span * float(progress[0]), label)
 			if status == ResourceLoader.THREAD_LOAD_LOADED:
 				return ResourceLoader.load_threaded_get(path)
 			if status != ResourceLoader.THREAD_LOAD_IN_PROGRESS:
 				break
 			await get_tree().process_frame
-	loading_report(from_f + span, "LOADING RESOURCES")
+	loading_report(from_f + span, label)
 	return load(path)
 
 
@@ -576,10 +607,14 @@ func _load_config() -> void:
 		if stored is Dictionary and not stored.is_empty():
 			face_settings[slot] = stored
 	touch_layout.clear()
+	touch_scales.clear()
 	for id in TOUCH_ORDER:
-		var stored_pos = cfg.get_value("controls", id, null)
+		var stored_scale = cfg.get_value("control_scale", id, null)
+		if stored_scale != null:
+			touch_scales[id] = clampf(float(stored_scale), TOUCH_SCALE_MIN, TOUCH_SCALE_MAX)
+		var stored_pos = cfg.get_value("control_layout", id, null)
 		if stored_pos is Vector2:
-			touch_layout[id] = clamp_touch_pos(id, stored_pos)
+			touch_layout[id] = stored_pos
 	for slot in SLOTS:
 		var stored_modular = cfg.get_value("modular", slot, {})
 		if stored_modular is Dictionary and not stored_modular.is_empty():
@@ -626,7 +661,9 @@ func _save_config() -> void:
 	cfg.set_value("board", "entries", entries)
 	cfg.set_value("board", "bests", bests)
 	for id in touch_layout:
-		cfg.set_value("controls", id, touch_layout[id])
+		cfg.set_value("control_layout", id, touch_layout[id])
+	for id in touch_scales:
+		cfg.set_value("control_scale", id, touch_scales[id])
 	for slot in modular_faces:
 		cfg.set_value("modular", slot, modular_faces[slot])
 	for slot in face_modes:
@@ -634,29 +671,92 @@ func _save_config() -> void:
 	cfg.save(CFG_PATH)
 
 
-# ---------------------------------------------------------------- touch control layout
+# ---------------------------------------------------------------- screen size and touch control layout
+
+## The visible screen in view units. Always at least 1280x720: wider phones get extra width, not black bars.
+func get_view_size() -> Vector2:
+	var v := get_viewport().get_visible_rect().size
+	return Vector2(maxf(v.x, VIEW_SIZE.x), maxf(v.y, VIEW_SIZE.y))
+
+
+## Notch / rounded-corner insets in view units: x = left, y = right (zero on desktop and on phones without a cutout).
+func safe_insets() -> Vector2:
+	if not OS.has_feature("mobile"):
+		return Vector2.ZERO
+	var win := get_window()
+	var scale_f := minf(float(win.size.x) / VIEW_SIZE.x, float(win.size.y) / VIEW_SIZE.y)
+	if scale_f <= 0.0:
+		return Vector2.ZERO
+	var safe := DisplayServer.get_display_safe_area()
+	var screen := DisplayServer.screen_get_size()
+	var left := maxf(float(safe.position.x), 0.0) / scale_f
+	var right := maxf(float(screen.x - safe.end.x), 0.0) / scale_f
+	return Vector2(minf(left, 120.0), minf(right, 120.0))
+
 
 func touch_default_pos(id: String) -> Vector2:
-	return TOUCH_BUTTONS[id]["pos"]
+	return _anchored_to_view(touch_default_anchor(id))
 
 
-## Keeps a button fully on screen.
-func clamp_touch_pos(id: String, pos: Vector2) -> Vector2:
-	var r := float(TOUCH_BUTTONS[id]["radius"]) + TOUCH_EDGE_MARGIN
-	return Vector2(clampf(pos.x, r, VIEW_SIZE.x - r), clampf(pos.y, r, VIEW_SIZE.y - r))
+func get_touch_scale(id: String) -> float:
+	return float(touch_scales.get(id, 1.0))
 
 
-## Centre of a touch button: the player's saved position, or the default.
-func get_touch_pos(id: String) -> Vector2:
+## Button radius in view units, including the player's size setting.
+func touch_radius(id: String) -> float:
+	return float(TOUCH_BUTTONS[id]["radius"]) * get_touch_scale(id)
+
+
+func set_touch_scale(id: String, value: float, save: bool = true) -> void:
+	if not TOUCH_BUTTONS.has(id):
+		return
+	touch_scales[id] = clampf(snappedf(value, 0.05), TOUCH_SCALE_MIN, TOUCH_SCALE_MAX)
 	if touch_layout.has(id):
-		return clamp_touch_pos(id, touch_layout[id])
-	return touch_default_pos(id)
+		set_touch_pos(id, get_touch_pos(id), false)      # a bigger button must still fit on screen
+	if save:
+		_save_config()
+
+
+## Positions are stored anchored to the screen edge they are closest to, so the left cluster stays on the
+## left and the right cluster on the right on every screen width: x >= 0 is the offset from the left edge,
+## x < 0 the offset from the right edge, y is the (negative) offset from the bottom.
+func _anchored_to_view(a: Vector2) -> Vector2:
+	var v := get_view_size()
+	var ins := safe_insets()
+	var x := a.x + ins.x if a.x >= 0.0 else v.x + a.x - ins.y
+	return Vector2(x, v.y + a.y)
+
+
+func _view_to_anchored(p: Vector2) -> Vector2:
+	var v := get_view_size()
+	var ins := safe_insets()
+	var ax := p.x - ins.x if p.x < v.x * 0.5 else p.x - v.x + ins.y
+	return Vector2(ax, p.y - v.y)
+
+
+func touch_default_anchor(id: String) -> Vector2:
+	var p: Vector2 = TOUCH_BUTTONS[id]["pos"]
+	return Vector2(p.x if p.x <= VIEW_SIZE.x * 0.5 else p.x - VIEW_SIZE.x, p.y - VIEW_SIZE.y)
+
+
+## Keeps a button (at its current size) fully on screen and out of the notch.
+func clamp_touch_pos(id: String, pos: Vector2) -> Vector2:
+	var v := get_view_size()
+	var ins := safe_insets()
+	var r := touch_radius(id) + TOUCH_EDGE_MARGIN
+	return Vector2(clampf(pos.x, ins.x + r, v.x - ins.y - r), clampf(pos.y, r, v.y - r))
+
+
+## Centre of a touch button in view space: the player's saved position, or the default.
+func get_touch_pos(id: String) -> Vector2:
+	var anchor: Vector2 = touch_layout.get(id, touch_default_anchor(id))
+	return clamp_touch_pos(id, _anchored_to_view(anchor))
 
 
 func set_touch_pos(id: String, pos: Vector2, save: bool = true) -> void:
 	if not TOUCH_BUTTONS.has(id):
 		return
-	touch_layout[id] = clamp_touch_pos(id, pos)
+	touch_layout[id] = _view_to_anchored(clamp_touch_pos(id, pos))
 	if save:
 		_save_config()
 
@@ -665,13 +765,15 @@ func save_touch_layout() -> void:
 	_save_config()
 
 
+## Reset Size & Position: every button back to its default spot and size 1.0x.
 func reset_touch_layout() -> void:
 	touch_layout.clear()
+	touch_scales.clear()
 	_save_config()
 
 
 func has_custom_touch_layout() -> bool:
-	return not touch_layout.is_empty()
+	return not touch_layout.is_empty() or not touch_scales.is_empty()
 
 
 # ---------------------------------------------------------------- guarded helpers (safe to call anywhere)
@@ -1226,6 +1328,7 @@ func play_sfx(sfx_name: String) -> void:
 # ================================================================ loading screen artwork (inner classes)
 
 ## War-zone backdrop: sunset sky, ruined skyline, smoke, embers and hazard-striped borders (redrawn ~30 fps).
+## The artwork is centred and bottom-anchored; the sky and ground simply extend on wide / tall screens.
 class LoadBackdrop extends Control:
 	const SKY := [[0.0, Color(0.08, 0.07, 0.13)], [250.0, Color(0.34, 0.14, 0.17)], [470.0, Color(0.82, 0.34, 0.13)], [590.0, Color(1.0, 0.68, 0.26)], [720.0, Color(0.35, 0.16, 0.08)]]
 	const BRASS := Color(0.78, 0.6, 0.25)
@@ -1236,16 +1339,17 @@ class LoadBackdrop extends Control:
 
 	func _init() -> void:
 		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		resized.connect(queue_redraw)
 		var rng := RandomNumberGenerator.new()
 		rng.seed = 4242
-		var x := -20.0
-		while x < 1300.0:
+		var x := -700.0
+		while x < 2000.0:
 			var w := rng.randf_range(36.0, 90.0)
 			var h := rng.randf_range(40.0, 170.0)
 			_towers.append(Rect2(x, 610.0 - h, w, h))
 			x += w + rng.randf_range(0.0, 14.0)
-		for i in 34:
-			_embers.append(Vector3(rng.randf_range(0.0, 1280.0), rng.randf_range(0.0, 720.0), rng.randf_range(25.0, 80.0)))
+		for i in 60:
+			_embers.append(Vector3(rng.randf_range(-700.0, 2000.0), rng.randf_range(0.0, 720.0), rng.randf_range(25.0, 80.0)))
 
 	func _process(delta: float) -> void:
 		if not is_visible_in_tree():
@@ -1267,45 +1371,55 @@ class LoadBackdrop extends Control:
 		return last[1]
 
 	func _draw() -> void:
+		var w := size.x
+		var h := size.y
+		var off := maxf(w - 1280.0, 0.0) * 0.5
+		var dy := maxf(h - 720.0, 0.0)
 		var y := 0.0
-		while y < 720.0:
-			draw_rect(Rect2(0, y, 1280, 7), _sky_color(y + 3.0))
+		while y < h:
+			draw_rect(Rect2(0, y, w, 7), _sky_color((y + 3.0) * 720.0 / h))
 			y += 7.0
+		draw_set_transform(Vector2(off, dy), 0.0, Vector2.ONE)
 		var flick := 0.85 + 0.15 * sin(_t * 3.0)
 		draw_circle(Vector2(880, 575), 150.0, Color(1.0, 0.6, 0.2, 0.12 * flick))
 		draw_circle(Vector2(880, 575), 105.0, Color(1.0, 0.75, 0.3, 0.2 * flick))
 		draw_circle(Vector2(880, 575), 70.0, Color(1.0, 0.9, 0.55, 0.55 * flick))
 		for r in _towers:
+			if r.end.x < -off or r.position.x > 1280.0 + off:
+				continue
 			draw_rect(r, Color(0.27, 0.11, 0.12))
 			draw_colored_polygon(PackedVector2Array([r.position, r.position + Vector2(r.size.x, 0), r.position + Vector2(r.size.x * 0.4, -14.0)]), Color(0.27, 0.11, 0.12))
-		draw_rect(Rect2(0, 608, 1280, 112), Color(0.07, 0.045, 0.05))
-		draw_rect(Rect2(0, 606, 1280, 4), Color(1.0, 0.55, 0.18, 0.5))
+		draw_rect(Rect2(-off, 608, w, 112), Color(0.07, 0.045, 0.05))
+		draw_rect(Rect2(-off, 606, w, 4), Color(1.0, 0.55, 0.18, 0.5))
 		for i in 16:
 			var f := fposmod(_t * 0.07 + float(i) / 16.0, 1.0)
-			var sx := 140.0 + float(i % 4) * 330.0 + sin(_t * 0.4 + float(i)) * 26.0
+			var sx := lerpf(-off, 1280.0 + off, (float(i) + 0.5) / 16.0) + sin(_t * 0.4 + float(i)) * 26.0
 			draw_circle(Vector2(sx, 610.0 - f * 520.0), 26.0 + f * 70.0, Color(0.09, 0.07, 0.08, 0.34 * (1.0 - f)))
 		for e in _embers:
+			if e.x < -off or e.x > 1280.0 + off:
+				continue
 			var py := fposmod(e.y - _t * e.z, 720.0)
 			var px := e.x + sin(_t * 1.3 + e.y) * 12.0
 			draw_circle(Vector2(px, py), 2.0, Color(1.0, 0.6, 0.15, 0.35 + 0.35 * sin(_t * 4.0 + e.x)))
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 		for i in 10:
 			var a := 0.05 * float(10 - i)
-			draw_rect(Rect2(i * 14, 0, 14, 720), Color(0, 0, 0, a))
-			draw_rect(Rect2(1280 - (i + 1) * 14, 0, 14, 720), Color(0, 0, 0, a))
-		_hazard_bar(0.0)
-		_hazard_bar(692.0)
+			draw_rect(Rect2(i * 14, 0, 14, h), Color(0, 0, 0, a))
+			draw_rect(Rect2(w - (i + 1) * 14, 0, 14, h), Color(0, 0, 0, a))
+		_hazard_bar(0.0, w)
+		_hazard_bar(h - 28.0, w)
 
-	func _hazard_bar(y0: float) -> void:
+	func _hazard_bar(y0: float, w: float) -> void:
 		var h := 28.0
-		draw_rect(Rect2(0, y0, 1280, h), Color(0.06, 0.06, 0.07))
+		draw_rect(Rect2(0, y0, w, h), Color(0.06, 0.06, 0.07))
 		var x := -56.0 + fposmod(_t * 24.0, 56.0)
-		while x < 1290.0:
+		while x < w + 10.0:
 			draw_colored_polygon(PackedVector2Array([Vector2(x, y0), Vector2(x + 28.0, y0), Vector2(x + 28.0 - h, y0 + h), Vector2(x - h, y0 + h)]), Color(0.95, 0.72, 0.1))
 			x += 56.0
 		var trim_y := y0 + h - 4.0 if y0 < 100.0 else y0
-		draw_rect(Rect2(0, trim_y, 1280, 4), BRASS)
+		draw_rect(Rect2(0, trim_y, w, 4), BRASS)
 		var rx := 40.0
-		while rx < 1280.0:
+		while rx < w:
 			draw_circle(Vector2(rx, y0 + h * 0.5), 5.0, Color(0.05, 0.04, 0.04))
 			draw_circle(Vector2(rx, y0 + h * 0.5), 3.5, BRASS)
 			rx += 96.0
@@ -1376,23 +1490,59 @@ class LoadGauge extends Control:
 		draw_string(f, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, 30, Color.WHITE)
 
 
-## The tactical deployment screen. Lives on its own CanvasLayer above everything and is created once by Global.
+## Brass stars flanking the boot-screen title.
+class LoadEmblem extends Control:
+	var _t := 0.0
+
+	func _init() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _process(delta: float) -> void:
+		if is_visible_in_tree():
+			_t += delta
+			queue_redraw()
+
+	func _star(center: Vector2, radius: float, col: Color) -> void:
+		var pts := PackedVector2Array()
+		for i in 10:
+			var r := radius if i % 2 == 0 else radius * 0.42
+			var a := -PI * 0.5 + TAU * float(i) / 10.0
+			pts.append(center + Vector2(cos(a), sin(a)) * r)
+		draw_colored_polygon(pts, col)
+
+	func _draw() -> void:
+		var pulse := 1.0 + 0.06 * sin(_t * 3.0)
+		for cx in [236.0, 1044.0]:
+			var c := Vector2(cx, 212.0)
+			_star(c + Vector2(3, 4), 52.0 * pulse, Color(0, 0, 0, 0.55))
+			_star(c, 52.0 * pulse, Color(0.78, 0.6, 0.25))
+			_star(c, 36.0 * pulse, Color(1.0, 0.86, 0.5))
+			draw_circle(c, 8.0, Color(0.55, 0.12, 0.08))
+
+
+## The tactical deployment screen (also used as the app-start boot screen). Lives on its own CanvasLayer above
+## everything and is created once by Global. Foreground widgets sit on a 1280x720 "stage" that is centred on wide
+## or tall screens; the backdrop fills the whole screen.
 class LoadingScreen extends CanvasLayer:
 	const GOLD := Color(1.0, 0.86, 0.5)
 	const BRASS := Color(0.78, 0.6, 0.25)
 	const TIP_SECONDS := 3.6
+	const BOOT_TEXTS := [[0.0, "INITIALIZING SYSTEMS..."], [0.3, "LOADING ARSENAL..."], [0.62, "CALIBRATING TOUCH CONTROLS..."], [0.85, "WARMING UP THE FRONT LINE..."], [0.99, "READY!"]]
 
 	var target := 0.0
 	var shown := 0.0
 	var elapsed := 0.0
 	var min_time := 2.0
 	var _active := false
+	var _boot := false
 	var _tips: Array[String] = []
 	var _tip_index := 0
 	var _tip_t := 0.0
 	var _dots_t := 0.0
 	var _title_base := ""
 	var _root: Control
+	var _stage: Control
+	var _back: LoadBackdrop
 	var _title: Label
 	var _sub: Label
 	var _header: Label
@@ -1404,6 +1554,12 @@ class LoadingScreen extends CanvasLayer:
 	var _pilot: Label
 	var _badge: TextureRect
 	var _gauge: LoadGauge
+	var _boot_title: Label
+	var _boot_sub: Label
+	var _emblem: LoadEmblem
+	var _plaque: Panel
+	var _regular: Array[Control] = []      # hidden while the boot screen is shown
+	var _boot_only: Array[Control] = []    # shown only on the boot screen
 	var _fade_tw: Tween
 	var _tip_tw: Tween
 
@@ -1424,7 +1580,7 @@ class LoadingScreen extends CanvasLayer:
 		l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.95))
 		l.add_theme_constant_override("outline_size", 8)
 		l.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		_root.add_child(l)
+		_stage.add_child(l)
 		return l
 
 	func _panel(rect: Rect2, fill: Color) -> Panel:
@@ -1442,7 +1598,7 @@ class LoadingScreen extends CanvasLayer:
 		sb.shadow_offset = Vector2(0, 4)
 		p.add_theme_stylebox_override("panel", sb)
 		p.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		_root.add_child(p)
+		_stage.add_child(p)
 		var rivets := LoadRivets.new()
 		rivets.size = rect.size
 		p.add_child(rivets)
@@ -1453,55 +1609,115 @@ class LoadingScreen extends CanvasLayer:
 		_root.size = Vector2(1280, 720)
 		_root.mouse_filter = Control.MOUSE_FILTER_STOP     # swallows taps while the screen is up
 		add_child(_root)
-		var back := LoadBackdrop.new()
-		back.size = Vector2(1280, 720)
-		_root.add_child(back)
+		_back = LoadBackdrop.new()
+		_back.size = Vector2(1280, 720)
+		_root.add_child(_back)
+		_stage = Control.new()
+		_stage.size = Vector2(1280, 720)
+		_stage.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_root.add_child(_stage)
 
 		_title = _label("", 54, GOLD, Rect2(0, 54, 1280, 70), HORIZONTAL_ALIGNMENT_CENTER)
 		_title.add_theme_constant_override("outline_size", 14)
 		_sub = _label("", 26, Color(1.0, 0.65, 0.15), Rect2(0, 122, 1280, 36), HORIZONTAL_ALIGNMENT_CENTER)
+		_regular.append(_title)
+		_regular.append(_sub)
 
-		_panel(Rect2(140, 170, 1000, 340), Color(0.12, 0.13, 0.15, 0.93))
-		_panel(Rect2(172, 202, 220, 232), Color(0.35, 0.45, 0.6, 1.0))
+		_regular.append(_panel(Rect2(140, 170, 1000, 340), Color(0.12, 0.13, 0.15, 0.93)))
+		_regular.append(_panel(Rect2(172, 202, 220, 232), Color(0.35, 0.45, 0.6, 1.0)))
 		_badge = TextureRect.new()
 		_badge.position = Vector2(182, 212)
 		_badge.size = Vector2(200, 200)
 		_badge.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		_badge.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		_root.add_child(_badge)
+		_stage.add_child(_badge)
+		_regular.append(_badge)
 		_pilot = _label("", 20, Color.WHITE, Rect2(172, 440, 220, 30), HORIZONTAL_ALIGNMENT_CENTER)
+		_regular.append(_pilot)
 
 		_header = _label("MISSION BRIEFING", 22, GOLD, Rect2(430, 196, 670, 30), HORIZONTAL_ALIGNMENT_LEFT)
+		_regular.append(_header)
 		_status = _label("", 30, Color.WHITE, Rect2(430, 234, 670, 44), HORIZONTAL_ALIGNMENT_LEFT)
 		_gauge = LoadGauge.new()
 		_gauge.position = Vector2(430, 300)
 		_gauge.size = Vector2(670, 64)
-		_root.add_child(_gauge)
+		_stage.add_child(_gauge)
 		_loadout = _label("", 19, Color(0.85, 0.9, 0.95), Rect2(430, 386, 670, 60), HORIZONTAL_ALIGNMENT_LEFT)
 		_loadout.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		_loadout.add_theme_constant_override("outline_size", 5)
+		_regular.append(_loadout)
 
-		_panel(Rect2(140, 528, 1000, 122), Color(0.1, 0.11, 0.12, 0.93))
+		_regular.append(_panel(Rect2(140, 528, 1000, 122), Color(0.1, 0.11, 0.12, 0.93)))
 		_tip_head = _label("FIELD TIP", 18, GOLD, Rect2(172, 538, 300, 26), HORIZONTAL_ALIGNMENT_LEFT)
 		_tip_count = _label("", 18, Color(0.7, 0.7, 0.75), Rect2(900, 538, 208, 26), HORIZONTAL_ALIGNMENT_RIGHT)
 		_tip_label = _label("", 26, Color.WHITE, Rect2(172, 568, 936, 74), HORIZONTAL_ALIGNMENT_LEFT)
 		_tip_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		_tip_label.add_theme_constant_override("outline_size", 6)
+		_regular.append(_tip_head)
+		_regular.append(_tip_count)
+		_regular.append(_tip_label)
+
+		# boot screen extras: brass plaque, big emblem title and stars
+		_plaque = _panel(Rect2(150, 110, 980, 200), Color(0.1, 0.11, 0.13, 0.9))
+		_boot_only.append(_plaque)
+		_emblem = LoadEmblem.new()
+		_emblem.size = Vector2(1280, 720)
+		_stage.add_child(_emblem)
+		_boot_only.append(_emblem)
+		_boot_title = _label("FACE & FURY", 118, GOLD, Rect2(0, 128, 1280, 150), HORIZONTAL_ALIGNMENT_CENTER)
+		_boot_title.add_theme_constant_override("outline_size", 22)
+		_boot_only.append(_boot_title)
+		_boot_sub = _label("ARCADE WAR-ZONE", 26, Color(1.0, 0.65, 0.15), Rect2(0, 262, 1280, 36), HORIZONTAL_ALIGNMENT_CENTER)
+		_boot_only.append(_boot_sub)
+		_set_boot_layout(false)
+
+	func _set_boot_layout(on: bool) -> void:
+		for n in _regular:
+			n.visible = not on
+		for n in _boot_only:
+			n.visible = on
+		if on:
+			_status.position = Vector2(0, 392)
+			_status.size = Vector2(1280, 44)
+			_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+			_gauge.position = Vector2(310, 450)
+			_gauge.size = Vector2(660, 64)
+		else:
+			_status.position = Vector2(430, 234)
+			_status.size = Vector2(670, 44)
+			_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+			_gauge.position = Vector2(430, 300)
+			_gauge.size = Vector2(670, 64)
+
+	## Sizes the backdrop to the visible screen and centres the 1280x720 stage on it.
+	func _fit() -> void:
+		var vs := get_viewport().get_visible_rect().size
+		_root.size = vs
+		_back.size = vs
+		_stage.position = ((vs - Vector2(1280, 720)) * 0.5).floor()
 
 	func _apply_font(f: Font) -> void:
 		if f == null:
 			return
-		for l in [_title, _sub, _header, _status, _tip_head, _pilot]:
+		for l in [_title, _sub, _header, _status, _tip_head, _pilot, _boot_title, _boot_sub]:
 			(l as Label).add_theme_font_override("font", f)
 		_gauge.font = f
 
-	## Prepares the screen for a new transition (it stays hidden until cover() is called).
-	func begin(title: String, subtitle: String, hero: Texture2D, pilot: String, tips: Array[String], loadout: String, min_secs: float, title_font: Font) -> void:
+	func _reset_progress(min_secs: float) -> void:
 		target = 0.0
 		shown = 0.0
 		elapsed = 0.0
 		min_time = maxf(0.4, min_secs)
+		_dots_t = 0.0
+		_tip_t = 0.0
+		_gauge.value = 0.0
+
+	## Prepares the screen for a mission / menu transition (it stays hidden until cover() is called).
+	func begin(title: String, subtitle: String, hero: Texture2D, pilot: String, tips: Array[String], loadout: String, min_secs: float, title_font: Font) -> void:
+		_boot = false
+		_set_boot_layout(false)
+		_reset_progress(min_secs)
 		_title_base = title
 		_title.text = title + "   "
 		_sub.text = subtitle
@@ -1509,24 +1725,40 @@ class LoadingScreen extends CanvasLayer:
 		_pilot.text = "PILOT  %s" % pilot
 		_status.text = "STANDING BY"
 		_loadout.text = loadout
-		_gauge.value = 0.0
 		_tips = tips
 		_tip_index = 0
-		_tip_t = 0.0
-		_dots_t = 0.0
 		_tip_label.text = tips[0] if not tips.is_empty() else ""
 		_tip_label.modulate.a = 1.0
 		_update_tip_count()
 		_apply_font(title_font)
 		_active = true
 
+	## Prepares the app-start boot screen: big emblem title, gauge and system status lines.
+	func begin_boot(min_secs: float, title_font: Font) -> void:
+		_boot = true
+		_set_boot_layout(true)
+		_reset_progress(min_secs)
+		_tips = []
+		_status.text = str(BOOT_TEXTS[0][1])
+		_apply_font(title_font)
+		_active = true
+
 	func set_target(value: float, text: String = "") -> void:
 		target = maxf(target, clampf(value, 0.0, 1.0))
-		if not text.is_empty():
+		if not text.is_empty() and not _boot:
 			_status.text = text
+
+	## Shows the screen immediately (no fade), e.g. over the Main Menu at app start.
+	func show_now() -> void:
+		_fit()
+		visible = true
+		_root.visible = true
+		_root.mouse_filter = Control.MOUSE_FILTER_STOP
+		_root.modulate.a = 1.0
 
 	## Fades the screen in over the running game / menu.
 	func cover(secs: float) -> void:
+		_fit()
 		visible = true
 		_root.visible = true
 		_root.mouse_filter = Control.MOUSE_FILTER_STOP
@@ -1570,6 +1802,14 @@ class LoadingScreen extends CanvasLayer:
 		var desired := minf(target, elapsed / min_time)
 		shown = move_toward(shown, desired, maxf((desired - shown) * 7.0, 0.3) * delta)
 		_gauge.value = shown
+		if _boot:
+			var line := str(BOOT_TEXTS[0][1])
+			for entry in BOOT_TEXTS:
+				if shown >= float(entry[0]):
+					line = str(entry[1])
+			if _status.text != line:
+				_status.text = line
+			return
 		_dots_t += delta
 		var dots := int(_dots_t * 2.5) % 4
 		_title.text = _title_base + ".".repeat(dots) + " ".repeat(3 - dots)

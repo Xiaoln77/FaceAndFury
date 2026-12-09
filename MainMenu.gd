@@ -126,6 +126,8 @@ func _ready() -> void:
 	_refresh_difficulty()
 	if Global.needs_terms():
 		_open_terms(true)
+	if not Global.boot_done:
+		Global.run_boot_screen()      # app-start boot screen: covers the menu now, fades out when ready
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -179,26 +181,50 @@ class Backdrop extends Control:
 	# small gunship in the upper left
 	const SHIP := [Vector2(62, 102), Vector2(88, 88), Vector2(128, 90), Vector2(146, 102), Vector2(204, 96), Vector2(212, 80), Vector2(220, 82), Vector2(216, 108), Vector2(144, 116), Vector2(118, 126), Vector2(82, 122)]
 
+	var _off := 0.0      # half of the extra width on wide screens
+
+	func _init() -> void:
+		resized.connect(queue_redraw)
+
 	func _draw() -> void:
+		var extra := maxf(size.x - 1280.0, 0.0)
+		var dy := maxf(size.y - 720.0, 0.0)
+		_off = extra * 0.5
+		# centre layer: sky, sun, skyline, bunkers, ground (sky and ground reach both screen edges)
+		draw_set_transform(Vector2(_off, dy), 0.0, Vector2.ONE)
+		if dy > 0.0:
+			var first: Color = SKY[0][1]
+			draw_rect(Rect2(-_off, -dy, 1280.0 + extra, dy + 1.0), first)
 		for i in SKY.size() - 1:
 			var top: float = SKY[i][0]
 			var bottom: float = SKY[i + 1][0]
 			var a: Color = SKY[i][1]
 			var b: Color = SKY[i + 1][1]
-			draw_polygon(PackedVector2Array([Vector2(0, top), Vector2(1280, top), Vector2(1280, bottom), Vector2(0, bottom)]), PackedColorArray([a, a, b, b]))
+			draw_polygon(PackedVector2Array([Vector2(-_off, top), Vector2(1280.0 + _off, top), Vector2(1280.0 + _off, bottom), Vector2(-_off, bottom)]), PackedColorArray([a, a, b, b]))
 		# low sun
 		for ring in 5:
 			draw_circle(Vector2(640, 570), 210.0 - ring * 30.0, Color(1.0, 0.75, 0.35, 0.07))
 		draw_circle(Vector2(640, 570), 70.0, Color(1.0, 0.9, 0.62))
 		_draw_skyline()
 		_draw_bunkers()
+		var ground := PackedVector2Array([Vector2(-_off - 10.0, 640)])
+		for k in GROUND.size() - 2:
+			ground.append(GROUND[k])
+		ground.append(Vector2(1280.0 + _off + 10.0, 638))
+		ground.append(Vector2(1280.0 + _off + 10.0, 720))
+		ground.append(Vector2(-_off - 10.0, 720))
+		_poly(Array(ground), INK)
+		# left edge: gunship and trooper
+		draw_set_transform(Vector2(0, dy), 0.0, Vector2.ONE)
 		_poly(SHIP, INK)
 		draw_line(Vector2(50, 78), Vector2(170, 78), INK, 4.0)
 		draw_line(Vector2(110, 78), Vector2(110, 90), INK, 4.0)
 		draw_circle(Vector2(216, 94), 15.0, Color(0.05, 0.04, 0.05, 0.45))
-		_poly(GROUND, INK)
 		_draw_trooper()
+		# right edge: walker
+		draw_set_transform(Vector2(extra, dy), 0.0, Vector2.ONE)
 		_draw_walker()
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 	func _poly(points: Array, color: Color, rim: bool = false) -> void:
 		var packed := PackedVector2Array(points)
@@ -210,8 +236,8 @@ class Backdrop extends Control:
 	func _draw_skyline() -> void:
 		var rng := RandomNumberGenerator.new()
 		rng.seed = 42
-		var x := 0.0
-		while x < 1280.0:
+		var x := -_off - 10.0
+		while x < 1280.0 + _off:
 			var w := rng.randf_range(60.0, 130.0)
 			var h := rng.randf_range(60.0, 170.0)
 			draw_rect(Rect2(x, 590.0 - h, w, h + 70.0), FAR)
@@ -285,7 +311,7 @@ class Embers extends Control:
 			_bits.append(_new_bit(randf_range(0.0, 720.0)))
 
 	func _new_bit(start_y: float) -> Dictionary:
-		return {"p": Vector2(randf_range(0.0, 1280.0), start_y), "speed": randf_range(22.0, 75.0), "r": randf_range(1.0, 2.8), "phase": randf_range(0.0, TAU)}
+		return {"p": Vector2(randf_range(0.0, maxf(size.x, 1280.0)), start_y), "speed": randf_range(22.0, 75.0), "r": randf_range(1.0, 2.8), "phase": randf_range(0.0, TAU)}
 
 	func _process(delta: float) -> void:
 		_clock += delta
@@ -301,7 +327,8 @@ class Embers extends Control:
 
 	func _draw() -> void:
 		var pulse := 0.5 + 0.5 * sin(_clock * 2.3)
-		for spot in [Vector2(190, 660), Vector2(1085, 662)]:
+		var shift := maxf(size.x - 1280.0, 0.0) * 0.5
+		for spot in [Vector2(190.0 + shift, 660), Vector2(1085.0 + shift, 662)]:
 			for ring in 4:
 				draw_circle(spot, 70.0 - ring * 15.0 + pulse * 8.0, Color(1.0, 0.42, 0.08, 0.07))
 		for bit in _bits:
@@ -476,8 +503,9 @@ func _build_ui() -> void:
 	var margin := MarginContainer.new()
 	add_child(margin)
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	margin.add_theme_constant_override("margin_left", SIDE_MARGIN)
-	margin.add_theme_constant_override("margin_right", SIDE_MARGIN)
+	var insets := Global.safe_insets()      # keep the menu out of a camera notch on phones
+	margin.add_theme_constant_override("margin_left", SIDE_MARGIN + int(insets.x))
+	margin.add_theme_constant_override("margin_right", SIDE_MARGIN + int(insets.y))
 	margin.add_theme_constant_override("margin_top", 2)
 	margin.add_theme_constant_override("margin_bottom", 38)
 
